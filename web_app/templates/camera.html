@@ -129,8 +129,13 @@
             
             <div class="cam-container">
                 <div class="no-face-warning" id="noFaceMsg"><i class="fa-solid fa-user-xmark"></i> Лицо не найдено в кадре</div>
-                <video id="videoStream" autoplay playsinline></video>
+                <video id="videoStream" autoplay playsinline muted></video>
+                <canvas id="overlay" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;transform:scaleX(-1);"></canvas>
                 <canvas id="canvas" style="display:none;"></canvas>
+                <div id="loadBanner" style="display:none;position:absolute;left:20px;bottom:20px;background:rgba(15,23,42,0.85);padding:8px 14px;border-radius:30px;font-size:0.85em;color:#60a5fa;backdrop-filter:blur(8px);">
+                    <i class="fa-solid fa-spinner fa-spin"></i> <span id="loadBannerText">модель загружается…</span>
+                </div>
+                <div id="fpsBadge" style="position:absolute;top:14px;right:14px;background:rgba(0,0,0,0.55);padding:6px 12px;border-radius:20px;font-family:monospace;font-size:0.8em;color:#94a3b8;">— FPS</div>
             </div>
 
             <div class="controls">
@@ -160,8 +165,21 @@
         const emotionEmojis = { 'Angry': '😠', 'Disgust': '🤢', 'Fear': '😨', 'Happy': '😊', 'Neutral': '😐', 'Sad': '😢', 'Surprise': '😲' };
         const emotionNamesRus = { 'Angry': 'Досада / Гнев', 'Disgust': 'Отвращение', 'Fear': 'Страх', 'Happy': 'Радость', 'Neutral': 'Нейтрально', 'Sad': 'Грусть', 'Surprise': 'Удивление' };
         const emotions = ['Angry', 'Disgust', 'Fear', 'Happy', 'Neutral', 'Sad', 'Surprise'];
-        
+
+        const TARGET_WIDTH = 320;     // даунскейл фрейма перед отправкой — экономит трафик и CPU
+        const MIN_INTERVAL = 250;     // нижняя граница интервала между запросами
+        const MAX_INTERVAL = 1500;    // верхняя граница (если бэкенд медленный)
+        const SCANNER_TIMEOUT = 6000; // запрос не должен висеть дольше
+
         let stream = null, isRunning = false;
+        let inFlight = false;
+        let pollHandle = null;
+        let lastFrameTs = 0;
+        let avgLatency = 400;
+        let abortCtrl = null;
+        // Уникальный session_id — чтобы сглаживание было только в пределах этой вкладки
+        const SESSION_ID = (crypto.randomUUID && crypto.randomUUID()) || ('s_' + Math.random().toString(36).slice(2));
+        let resetNextFrame = true;
 
         function initUI() {
             document.getElementById('emotionsList').innerHTML = emotions.map(e => `
@@ -173,24 +191,52 @@
         }
         initUI();
 
+        // ── Подсветка статуса загрузки моделей ────────────────────────────────
+        async function pollServerStatus() {
+            try {
+                const r = await fetch('/api/status');
+                const s = await r.json();
+                const banner = document.getElementById('loadBanner');
+                const txt = document.getElementById('loadBannerText');
+                if (!s.model_loaded) {
+                    banner.style.display = 'block';
+                    let t = 'модель загружается…';
+                    if (s.load_progress && s.load_progress.detail) t = s.load_progress.detail;
+                    txt.textContent = t;
+                } else {
+                    banner.style.display = 'none';
+                }
+            } catch (e) {}
+        }
+        setInterval(pollServerStatus, 2000); pollServerStatus();
+
         async function startCamera() {
             try {
-                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
-                document.getElementById('videoStream').srcObject = stream;
+                stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
+                });
+                const video = document.getElementById('videoStream');
+                video.srcObject = stream;
+                await video.play().catch(() => {});
                 isRunning = true;
+                resetNextFrame = true;  // на старте — чистим серверный буфер сглаживания
                 updateStatus('СКАНИРОВАНИЕ...', true);
-                analyzeFrame();
-            } catch (err) { alert('Ошибка доступа: ' + err.message); }
+                scheduleNext(0);
+            } catch (err) { alert('Ошибка доступа к камере: ' + err.message); }
         }
 
         function stopCamera() {
             isRunning = false;
+            if (abortCtrl) { try { abortCtrl.abort(); } catch (_) {} abortCtrl = null; }
+            if (pollHandle) { clearTimeout(pollHandle); pollHandle = null; }
             if (stream) stream.getTracks().forEach(t => t.stop());
             stream = null;
             updateStatus('ОСТАНОВЛЕНО', false);
             document.getElementById('emotionLabel').textContent = 'ВЫКЛ';
             document.getElementById('currentEmoji').textContent = '-';
             document.getElementById('noFaceMsg').style.display = 'none';
+            const ov = document.getElementById('overlay'); ov.getContext('2d').clearRect(0, 0, ov.width, ov.height);
+            document.getElementById('fpsBadge').textContent = '— FPS';
             emotions.forEach(e => {
                 document.getElementById(`bar-${e}`).style.width = '0%';
                 document.getElementById(`val-${e}`).textContent = '0%';
@@ -202,46 +248,100 @@
             document.getElementById('statusDot').className = 'dot' + (active ? ' active' : '');
         }
 
-        async function analyzeFrame() {
+        function drawBox(box, imgSize, emotion) {
+            const ov = document.getElementById('overlay');
+            const video = document.getElementById('videoStream');
+            ov.width = video.clientWidth;
+            ov.height = video.clientHeight;
+            const ctx = ov.getContext('2d');
+            ctx.clearRect(0, 0, ov.width, ov.height);
+            if (!box || !imgSize) return;
+            const sx = ov.width / imgSize.width;
+            const sy = ov.height / imgSize.height;
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = '#3b82f6';
+            ctx.shadowColor = 'rgba(59,130,246,0.7)';
+            ctx.shadowBlur = 12;
+            ctx.strokeRect(box.x * sx, box.y * sy, box.w * sx, box.h * sy);
+            ctx.shadowBlur = 0;
+            ctx.font = 'bold 14px Inter, system-ui';
+            ctx.fillStyle = '#3b82f6';
+            // Эмоция — в зеркале возвращаем нормальный текст
+            ctx.save(); ctx.scale(-1, 1);
+            const label = emotionNamesRus[emotion] || emotion;
+            ctx.fillText(label, -(box.x * sx + box.w * sx) , box.y * sy - 6);
+            ctx.restore();
+        }
+
+        function scheduleNext(delay) {
             if (!isRunning) return;
+            pollHandle = setTimeout(analyzeFrame, delay);
+        }
+
+        async function analyzeFrame() {
+            if (!isRunning || inFlight) { scheduleNext(50); return; }
             const video = document.getElementById('videoStream');
             const canvas = document.getElementById('canvas');
 
-            if (video.readyState === video.HAVE_ENOUGH_DATA) {
-                canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-                canvas.getContext('2d').drawImage(video, 0, 0);
-
-                canvas.toBlob(async (blob) => {
-                    const reader = new FileReader();
-                    reader.onloadend = async () => {
-                        try {
-                            const res = await fetch('/api/recognize-frame', {
-                                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ image: reader.result })
-                            });
-                            const result = await res.json();
-
-                            if (!isRunning) return; // камера остановлена пока шёл запрос
-
-                            if (result.face_detected) {
-                                document.getElementById('noFaceMsg').style.display = 'none';
-                                document.getElementById('currentEmoji').textContent = emotionEmojis[result.emotion];
-                                document.getElementById('emotionLabel').textContent = emotionNamesRus[result.emotion];
-                                
-                                emotions.forEach(e => {
-                                    let val = result.scores[e] || 0;
-                                    document.getElementById(`bar-${e}`).style.width = `${val}%`;
-                                    document.getElementById(`val-${e}`).textContent = `${val.toFixed(1)}%`;
-                                });
-                            } else {
-                                document.getElementById('noFaceMsg').style.display = 'block';
-                            }
-                        } catch (e) {}
-                    };
-                    reader.readAsDataURL(blob);
-                }, 'image/jpeg', 0.5);
+            if (video.readyState !== video.HAVE_ENOUGH_DATA || !video.videoWidth) {
+                scheduleNext(120); return;
             }
-            setTimeout(analyzeFrame, 400); // 400ms -> 2.5 FPS для экономии ЦП
+
+            // Даунскейл до TARGET_WIDTH — экономит трафик/CPU без потери точности на 48x48 ROI
+            const ratio = video.videoHeight / video.videoWidth;
+            canvas.width = TARGET_WIDTH;
+            canvas.height = Math.round(TARGET_WIDTH * ratio);
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+            const t0 = performance.now();
+            inFlight = true;
+            abortCtrl = new AbortController();
+            const timeoutId = setTimeout(() => { try { abortCtrl.abort(); } catch (_) {} }, SCANNER_TIMEOUT);
+
+            try {
+                const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+                const payload = { image: dataUrl, session_id: SESSION_ID };
+                if (resetNextFrame) { payload.reset = true; resetNextFrame = false; }
+                const res = await fetch('/api/recognize-frame', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: abortCtrl.signal,
+                });
+                const result = await res.json();
+                if (!isRunning) return;
+
+                const dt = performance.now() - t0;
+                avgLatency = avgLatency * 0.7 + dt * 0.3;
+                const fps = 1000 / Math.max(avgLatency, MIN_INTERVAL);
+                document.getElementById('fpsBadge').textContent = fps.toFixed(1) + ' FPS · ' + dt.toFixed(0) + ' мс';
+
+                if (result.face_detected) {
+                    document.getElementById('noFaceMsg').style.display = 'none';
+                    document.getElementById('currentEmoji').textContent = emotionEmojis[result.emotion];
+                    document.getElementById('emotionLabel').textContent = emotionNamesRus[result.emotion];
+                    emotions.forEach(e => {
+                        const val = result.scores[e] || 0;
+                        document.getElementById(`bar-${e}`).style.width = `${val}%`;
+                        document.getElementById(`val-${e}`).textContent = `${val.toFixed(1)}%`;
+                    });
+                    drawBox(result.box, result.image_size, result.emotion);
+                } else {
+                    document.getElementById('noFaceMsg').style.display = 'block';
+                    drawBox(null);
+                }
+            } catch (err) {
+                if (err.name !== 'AbortError') {
+                    document.getElementById('fpsBadge').textContent = 'ошибка сети';
+                }
+            } finally {
+                clearTimeout(timeoutId);
+                inFlight = false;
+                abortCtrl = null;
+                // Self-paced: следующий запрос — сразу как только этот завершился, но не чаще MIN_INTERVAL
+                const next = Math.min(MAX_INTERVAL, Math.max(MIN_INTERVAL, MIN_INTERVAL - (performance.now() - t0)));
+                scheduleNext(next);
+            }
         }
     </script>
 </body>

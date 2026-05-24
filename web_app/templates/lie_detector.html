@@ -97,9 +97,14 @@
     
     <div class="container">
         <div class="hero">
-            <div class="badge-dataset"><i class="fa-solid fa-database"></i> Модель обучена на: Real-Life Trial Data (Распознавание лжи на базе судебных слушаний)</div>
+            <div class="badge-dataset" style="background:rgba(245,158,11,0.12);border-color:rgba(245,158,11,0.4);color:#fbbf24;">
+                <i class="fa-solid fa-triangle-exclamation"></i> Модуль в активной разработке — результаты являются демонстрационными и не должны использоваться для реальных решений
+            </div>
             <h1>Мультимодальный Полиграф</h1>
             <p>Нейросеть слияния потоков (Sensor Fusion) в реальном времени. Оценивает паттерны мимического стресса и тембральные аномалии голоса (Форманты) для вычисления вероятности скрываемой информации.</p>
+            <div style="margin-top:20px;display:inline-flex;align-items:center;gap:10px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.25);color:#fca5a5;padding:10px 18px;border-radius:14px;font-size:0.92em;font-weight:600;">
+                <i class="fa-solid fa-flask"></i> BETA · функция ещё дорабатывается, точность пока ограничена
+            </div>
         </div>
         
         <div class="grid">
@@ -157,66 +162,102 @@
     </div>
 
     <script>
+        const TARGET_WIDTH = 320;
+        const MIN_INTERVAL = 350;
+        const MAX_INTERVAL = 2000;
+        const SCANNER_TIMEOUT = 8000;
+
         let videoStream = null;
         let isRunning = false;
-        let scanInterval;
+        let inFlight = false;
+        let abortCtrl = null;
+        let pollHandle = null;
+        let avgLatency = 600;
         let audioContext, analyser, dataArray;
         let audioCtx2D, audCanvas;
         let animationId;
+        const SESSION_ID = (crypto.randomUUID && crypto.randomUUID()) || ('s_' + Math.random().toString(36).slice(2));
+        let resetNextFrame = true;
 
         // Эффект плавного изменения чисел
         let currMaster = 0, currFace = 0, currAudio = 0;
+        function smooth(oldV, newV) { return oldV + (newV - oldV) * 0.18; }
 
-        function smooth(oldV, newV) { return oldV + (newV - oldV) * 0.15; }
+        // Опрос статуса моделей
+        async function pollServerStatus() {
+            try {
+                const r = await fetch('/api/status');
+                const s = await r.json();
+                if (!s.lie_model_loaded && !s.model_loaded) {
+                    document.getElementById('masterStatus').innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i> ' +
+                        (s.load_progress && s.load_progress.detail ? s.load_progress.detail : 'модели загружаются…');
+                }
+            } catch (e) {}
+        }
+        setInterval(pollServerStatus, 2500);
 
         async function startScan() {
             try {
-                videoStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: true });
-                document.getElementById('videoStream').srcObject = videoStream;
+                videoStream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+                    audio: true
+                });
+                const video = document.getElementById('videoStream');
+                video.srcObject = videoStream;
+                video.muted = true; // важно: иначе будет фидбэк
+                await video.play().catch(() => {});
                 document.getElementById('startBtn').style.display = 'none';
                 document.getElementById('stopBtn').style.display = 'flex';
                 document.getElementById('recBadge').style.display = 'flex';
-                
+
                 document.getElementById('faceCard').classList.add('active');
                 document.getElementById('audioCard').classList.add('active');
-                
+
                 // Подготовка Audio API
                 audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                if (audioContext.state === 'suspended') await audioContext.resume();
                 analyser = audioContext.createAnalyser();
                 const source = audioContext.createMediaStreamSource(videoStream);
-                source.connect(analyser); // без вывода на динамики
-                analyser.fftSize = 128; // 64 bin
+                source.connect(analyser);
+                analyser.fftSize = 128;
                 dataArray = new Uint8Array(analyser.frequencyBinCount);
-                
-                // Визуализатор
+
                 audCanvas = document.getElementById('audioCanvas');
                 audioCtx2D = audCanvas.getContext('2d');
-                
+
                 isRunning = true;
+                resetNextFrame = true;
                 drawVisualizer();
-                analyzeLoop();
+                scheduleNext(0);
             } catch (err) {
                 alert("Ошибка доступа: " + err.message);
             }
         }
-        
+
         function stopScan() {
             isRunning = false;
-            clearTimeout(scanInterval);
+            if (abortCtrl) { try { abortCtrl.abort(); } catch (_) {} abortCtrl = null; }
+            if (pollHandle) { clearTimeout(pollHandle); pollHandle = null; }
             cancelAnimationFrame(animationId);
             if (videoStream) videoStream.getTracks().forEach(t => t.stop());
-            if (audioContext) audioContext.close();
-            
+            if (audioContext) audioContext.close().catch(() => {});
+
             document.getElementById('startBtn').style.display = 'flex';
             document.getElementById('stopBtn').style.display = 'none';
             document.getElementById('recBadge').style.display = 'none';
             document.getElementById('faceCard').classList.remove('active');
             document.getElementById('audioCard').classList.remove('active');
             updateUI({ lie_probability: 0, face_stress: 0, audio_stress: 0 }, true);
-            document.getElementById('masterStatus').innerHTML = "ОСТАНОВЛЕНО";
-            document.getElementById('masterStatus').style.color = "#94a3b8";
-            document.getElementById('masterStatus').style.borderColor = "transparent";
-            document.getElementById('masterStatus').style.background = "rgba(255,255,255,0.05)";
+            const ms = document.getElementById('masterStatus');
+            ms.innerHTML = "ОСТАНОВЛЕНО";
+            ms.style.color = "#94a3b8";
+            ms.style.borderColor = "transparent";
+            ms.style.background = "rgba(255,255,255,0.05)";
+        }
+
+        function scheduleNext(delay) {
+            if (!isRunning) return;
+            pollHandle = setTimeout(analyzeLoop, delay);
         }
 
         // Отрисовка частот звука в реальном времени
@@ -284,45 +325,53 @@
             if (!isReset) applyTheme(currMaster);
         }
 
-        function analyzeLoop() {
-            if (!isRunning) return;
+        async function analyzeLoop() {
+            if (!isRunning) { return; }
+            if (inFlight) { scheduleNext(80); return; }
             const video = document.getElementById('videoStream');
             const canvas = document.getElementById('canvas');
-            
-            if (video.readyState === video.HAVE_ENOUGH_DATA) {
-                // Видео
-                canvas.width = video.videoWidth;
-                canvas.height = video.videoHeight;
-                canvas.getContext('2d').drawImage(video, 0, 0);
-                
-                // Аудио: снимаем текущие 40 бинов для сети
-                let rawFreqs = new Uint8Array(40);
-                analyser.getByteFrequencyData(rawFreqs); // заполнили буфер
-                let audioFeatures = Array.from(rawFreqs).map(x => x / 255.0);
-                
-                canvas.toBlob(async (blob) => {
-                    const reader = new FileReader();
-                    reader.onloadend = async () => {
-                        try {
-                            const res = await fetch('/api/detect-lie', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ 
-                                    image: reader.result,
-                                    audio_features: audioFeatures
-                                })
-                            });
-                            
-                            const data = await res.json();
-                            if (data.status === 'success') {
-                                updateUI(data);
-                            }
-                        } catch (err) {}
-                    };
-                    reader.readAsDataURL(blob);
-                }, 'image/jpeg', 0.5);
+
+            if (video.readyState !== video.HAVE_ENOUGH_DATA || !video.videoWidth) {
+                scheduleNext(150); return;
             }
-            scanInterval = setTimeout(analyzeLoop, 1000);
+
+            // Даунскейл — стабильнее на медленных сетях
+            const ratio = video.videoHeight / video.videoWidth;
+            canvas.width = TARGET_WIDTH;
+            canvas.height = Math.round(TARGET_WIDTH * ratio);
+            canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+
+            // Аудио-фичи: 40 первых бинов нормализованы
+            let rawFreqs = new Uint8Array(analyser.frequencyBinCount);
+            analyser.getByteFrequencyData(rawFreqs);
+            const audioFeatures = Array.from(rawFreqs.slice(0, 40)).map(x => x / 255.0);
+
+            const t0 = performance.now();
+            inFlight = true;
+            abortCtrl = new AbortController();
+            const tid = setTimeout(() => { try { abortCtrl.abort(); } catch (_) {} }, SCANNER_TIMEOUT);
+
+            try {
+                const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+                const payload = { image: dataUrl, audio_features: audioFeatures, session_id: SESSION_ID };
+                if (resetNextFrame) { payload.reset = true; resetNextFrame = false; }
+                const res = await fetch('/api/detect-lie', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: abortCtrl.signal,
+                });
+                const data = await res.json();
+                if (!isRunning) return;
+                if (data.status === 'success') updateUI(data);
+                avgLatency = avgLatency * 0.7 + (performance.now() - t0) * 0.3;
+            } catch (err) {} finally {
+                clearTimeout(tid);
+                inFlight = false;
+                abortCtrl = null;
+                const next = Math.min(MAX_INTERVAL, Math.max(MIN_INTERVAL, MIN_INTERVAL - (performance.now() - t0)));
+                scheduleNext(next);
+            }
         }
     </script>
 </body>

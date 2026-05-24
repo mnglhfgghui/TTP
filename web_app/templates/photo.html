@@ -72,7 +72,10 @@
                 <p style="color: var(--text-muted); font-size: 0.9em;">или кликните для выбора (JPG, PNG)</p>
                 <input type="file" id="fileInput" accept="image/*">
             </div>
-            <img id="imgPreview">
+            <div id="imgWrap" style="position:relative;display:none;margin-top:20px;">
+                <img id="imgPreview" style="display:block;width:100%;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,0.5);">
+                <canvas id="imgOverlay" style="position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;"></canvas>
+            </div>
             <button class="btn-analyze" id="analyzeBtn" onclick="runAnalysis()"><i class="fa-solid fa-brain"></i> ЗАПУСТИТЬ ИИ-АНАЛИЗ</button>
         </div>
 
@@ -91,21 +94,64 @@
         const dropZone = document.getElementById('dropZone');
         let selectedFile = null;
 
-        // Фишечка: Драг-н-дроп и превью
+        const imgWrap = document.getElementById('imgWrap');
+        const imgOverlay = document.getElementById('imgOverlay');
+
+        // Drag & drop по упомянутой зоне
+        ['dragover', 'dragenter'].forEach(ev => dropZone.addEventListener(ev, e => { e.preventDefault(); dropZone.classList.add('dragover'); }));
+        ['dragleave', 'drop'].forEach(ev => dropZone.addEventListener(ev, e => { e.preventDefault(); dropZone.classList.remove('dragover'); }));
+        dropZone.addEventListener('drop', e => {
+            const file = e.dataTransfer.files[0];
+            if (file) {
+                fileInput.files = e.dataTransfer.files;
+                fileInput.dispatchEvent(new Event('change'));
+            }
+        });
+
         fileInput.addEventListener('change', function() {
             const file = this.files[0];
             if (file) {
                 selectedFile = file;
                 const reader = new FileReader();
-                reader.onload = e => { 
-                    imgPreview.src = e.target.result; 
-                    imgPreview.style.display = 'block'; 
+                reader.onload = e => {
+                    imgPreview.src = e.target.result;
+                    imgWrap.style.display = 'block';
                     dropZone.style.display = 'none';
                     analyzeBtn.style.display = 'block';
+                    // очистим оверлей от предыдущего анализа
+                    imgPreview.onload = () => {
+                        imgOverlay.width = imgPreview.naturalWidth;
+                        imgOverlay.height = imgPreview.naturalHeight;
+                        imgOverlay.getContext('2d').clearRect(0, 0, imgOverlay.width, imgOverlay.height);
+                    };
                 };
                 reader.readAsDataURL(file);
             }
         });
+
+        function drawFaceBoxes(faces, imageSize) {
+            if (!imageSize) return;
+            imgOverlay.width = imageSize.width;
+            imgOverlay.height = imageSize.height;
+            const ctx = imgOverlay.getContext('2d');
+            ctx.clearRect(0, 0, imgOverlay.width, imgOverlay.height);
+            ctx.lineWidth = Math.max(3, imageSize.width / 400);
+            ctx.font = `bold ${Math.max(16, imageSize.width / 50)}px Inter, system-ui`;
+            faces.forEach(f => {
+                const b = f.box; if (!b) return;
+                ctx.strokeStyle = '#22c55e';
+                ctx.shadowColor = 'rgba(34,197,94,0.7)';
+                ctx.shadowBlur = 12;
+                ctx.strokeRect(b.x, b.y, b.w, b.h);
+                ctx.shadowBlur = 0;
+                const label = `${f.emoji} ${f.emotion} ${f.confidence.toFixed(0)}%`;
+                const w = ctx.measureText(label).width + 14;
+                ctx.fillStyle = 'rgba(15,23,42,0.85)';
+                ctx.fillRect(b.x, Math.max(0, b.y - 30), w, 28);
+                ctx.fillStyle = '#22c55e';
+                ctx.fillText(label, b.x + 6, Math.max(20, b.y - 10));
+            });
+        }
 
         async function runAnalysis() {
             if (!selectedFile) return;
@@ -128,11 +174,18 @@
                 analyzeBtn.style.opacity = '1';
                 analyzeBtn.disabled = false;
 
+                if (result.error) {
+                    const note = result.loading ? '⏳ Модель ещё загружается, попробуйте через несколько секунд' : ('❌ ' + result.error);
+                    document.getElementById('resultsContainer').innerHTML = `<div style="color: #f59e0b; padding: 20px; background: rgba(245,158,11,0.1); border-radius: 12px;">${note}</div>`;
+                    return;
+                }
+
                 if (result.num_faces === 0) {
                     document.getElementById('resultsContainer').innerHTML = `<div style="color: #ef4444; padding: 20px; background: rgba(239,68,68,0.1); border-radius: 12px;"><i class="fa-solid fa-triangle-exclamation"></i> Лица на фото не обнаружены!</div>`;
                     return;
                 }
 
+                drawFaceBoxes(result.faces, result.image_size);
                 document.getElementById('resultsContainer').innerHTML = `<div style="margin-bottom: 15px; color: #22c55e;"><i class="fa-solid fa-check-double"></i> Найдено лиц: ${result.num_faces}</div>`;
 
                 const emotionNamesRus = { 'Angry': 'Досада / Гнев', 'Disgust': 'Отвращение', 'Fear': 'Страх', 'Happy': 'Радость', 'Neutral': 'Нейтрально', 'Sad': 'Грусть', 'Surprise': 'Удивление' };

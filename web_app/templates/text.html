@@ -66,8 +66,14 @@
     <div class="workspace">
         <div class="panel">
             <h2 style="margin-bottom: 20px; font-weight: 800; color: #c084fc;"><i class="fa-solid fa-language"></i> Текстовая Семантика NLP</h2>
-            <textarea id="textInput" class="text-area" placeholder="Введите текст сюда... 
+            <textarea id="textInput" class="text-area" placeholder="Введите текст сюда...
 Пример: Я не знаю, как это описать, но меня все невероятно раздражает."></textarea>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:0.85em;color:var(--text-muted);">
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                    <input type="checkbox" id="liveMode" checked> анализировать в реальном времени
+                </label>
+                <span id="charCount">0 символов</span>
+            </div>
             <button class="btn-analyze" id="analyzeBtn" onclick="runTextAnalysis()"><i class="fa-solid fa-robot"></i> ЗАПУСТИТЬ ОЦЕНКУ NLP</button>
         </div>
 
@@ -97,48 +103,78 @@
 
     <script>
         const emotionNamesRus = { 'Angry': 'Досада / Гнев', 'Disgust': 'Отвращение', 'Fear': 'Страх', 'Happy': 'Радость', 'Neutral': 'Нейтрально', 'Sad': 'Грусть', 'Surprise': 'Удивление' };
-        
-        async function runTextAnalysis() {
-            const text = document.getElementById('textInput').value;
-            if (!text.trim()) { alert('Введите текст!'); return; }
 
+        const txt = document.getElementById('textInput');
+        const charCount = document.getElementById('charCount');
+        const liveCheckbox = document.getElementById('liveMode');
+        let debounceTimer = null;
+        let inFlight = false;
+        let pendingText = null;
+        let abortCtrl = null;
+
+        function renderResult(data) {
             document.getElementById('welcomeState').style.display = 'none';
-            document.getElementById('resultsPanel').style.opacity = '0';
-            document.getElementById('loader').style.display = 'block';
-            document.getElementById('analyzeBtn').disabled = true;
-            document.getElementById('analyzeBtn').style.opacity = '0.5';
+            document.getElementById('domLabel').textContent = emotionNamesRus[data.emotion];
+            document.getElementById('domEmoji').textContent = data.emoji;
+            const sorted = Object.entries(data.scores).sort((a, b) => b[1] - a[1]);
+            document.getElementById('barsInjection').innerHTML = sorted.map(([emo, val]) => `
+                <div class="score-bar">
+                    <div class="sc-title"><span>${emotionNamesRus[emo] || emo}</span><span>${val.toFixed(1)}%</span></div>
+                    <div class="sc-track"><div class="sc-fill" style="width: ${val}%;"></div></div>
+                </div>
+            `).join('');
+            document.getElementById('resultsPanel').style.opacity = '1';
+        }
 
+        async function analyzeText(text, showLoader) {
+            if (inFlight) { pendingText = text; return; }
+            if (abortCtrl) { try { abortCtrl.abort(); } catch (_) {} }
+            abortCtrl = new AbortController();
+            inFlight = true;
+            if (showLoader) document.getElementById('loader').style.display = 'block';
             try {
                 const res = await fetch('/api/recognize-text', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: text })
+                    body: JSON.stringify({ text }),
+                    signal: abortCtrl.signal,
                 });
                 const data = await res.json();
-                
-                setTimeout(() => {
-                    document.getElementById('loader').style.display = 'none';
-                    document.getElementById('analyzeBtn').disabled = false;
-                    document.getElementById('analyzeBtn').style.opacity = '1';
-                    
-                    document.getElementById('domLabel').textContent = emotionNamesRus[data.emotion];
-                    document.getElementById('domEmoji').textContent = data.emoji;
-
-                    const sorted = Object.entries(data.scores).sort((a, b) => b[1] - a[1]);
-                    document.getElementById('barsInjection').innerHTML = sorted.map(([emo, val]) => `
-                        <div class="score-bar">
-                            <div class="sc-title"><span>${emotionNamesRus[emo] || emo}</span><span>${val.toFixed(1)}%</span></div>
-                            <div class="sc-track"><div class="sc-fill" style="width: ${val}%;"></div></div>
-                        </div>
-                    `).join('');
-
-                    document.getElementById('resultsPanel').style.opacity = '1';
-                }, 800); // Фишечка: Искусственная задержка для имитации "тяжелых нейросетевых NLP" вычислений
+                if (data && data.emotion) renderResult(data);
             } catch (e) {
-                alert("Ошибка соединения с API");
+                if (e.name !== 'AbortError' && showLoader) {
+                    alert('Ошибка соединения с API');
+                }
+            } finally {
                 document.getElementById('loader').style.display = 'none';
+                inFlight = false;
+                abortCtrl = null;
+                if (pendingText !== null) {
+                    const next = pendingText; pendingText = null;
+                    analyzeText(next, false);
+                }
             }
         }
+
+        async function runTextAnalysis() {
+            const text = txt.value;
+            if (!text.trim()) { alert('Введите текст!'); return; }
+            document.getElementById('analyzeBtn').disabled = true;
+            document.getElementById('analyzeBtn').style.opacity = '0.5';
+            await analyzeText(text, true);
+            document.getElementById('analyzeBtn').disabled = false;
+            document.getElementById('analyzeBtn').style.opacity = '1';
+        }
+
+        // ── Live режим: анализ при наборе с дебаунсом 220 мс ──────────────────
+        txt.addEventListener('input', () => {
+            charCount.textContent = (txt.value.length) + ' символов';
+            if (!liveCheckbox.checked) return;
+            const text = txt.value;
+            if (!text.trim()) return;
+            clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(() => analyzeText(text, false), 220);
+        });
     </script>
 </body>
 </html>

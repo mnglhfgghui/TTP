@@ -74,12 +74,39 @@
         <div class="panel">
             <h2 style="margin-bottom: 5px; font-weight: 800; color: var(--primary);"><i class="fa-solid fa-wave-square"></i> Анализ Интонации</h2>
             <p style="color: var(--text-muted); margin-bottom: 20px;">Извлечение эмоций из тембра и формант (Voice Metrics).</p>
-            
-            <div class="upload-area" id="dropZone">
-                <i class="fa-solid fa-file-audio upload-icon"></i>
-                <h3 style="margin-bottom: 10px;">Загрузите голосовую запись</h3>
-                <p style="color: var(--text-muted); font-size: 0.9em;">Поддерживается: WAV, MP3, OGG</p>
-                <input type="file" id="audioInput" accept="audio/*">
+
+            <!-- Переключатель режимов -->
+            <div style="display:flex;gap:10px;margin-bottom:15px;">
+                <button id="tabUpload" class="tabBtn active" onclick="switchTab('upload')" style="flex:1;padding:10px;border-radius:10px;border:1px solid rgba(255,255,255,0.1);background:rgba(16,185,129,0.15);color:#34d399;font-weight:600;cursor:pointer;">
+                    <i class="fa-solid fa-cloud-arrow-up"></i> Загрузить файл
+                </button>
+                <button id="tabRecord" class="tabBtn" onclick="switchTab('record')" style="flex:1;padding:10px;border-radius:10px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.04);color:var(--text-muted);font-weight:600;cursor:pointer;">
+                    <i class="fa-solid fa-microphone"></i> Записать с микрофона
+                </button>
+            </div>
+
+            <div id="paneUpload">
+                <div class="upload-area" id="dropZone">
+                    <i class="fa-solid fa-file-audio upload-icon"></i>
+                    <h3 style="margin-bottom: 10px;">Загрузите голосовую запись</h3>
+                    <p style="color: var(--text-muted); font-size: 0.9em;">Поддерживается: WAV, MP3, OGG, WEBM</p>
+                    <input type="file" id="audioInput" accept="audio/*">
+                </div>
+            </div>
+
+            <div id="paneRecord" style="display:none;">
+                <div style="background:rgba(0,0,0,0.2);border:1px solid rgba(255,255,255,0.05);border-radius:16px;padding:30px;text-align:center;">
+                    <div id="recIcon" style="font-size:4em;color:var(--primary);margin-bottom:15px;">
+                        <i class="fa-solid fa-microphone"></i>
+                    </div>
+                    <div id="recTimer" style="font-family:monospace;font-size:2em;font-weight:800;color:#fff;letter-spacing:2px;">00:00</div>
+                    <p id="recHint" style="color:var(--text-muted);margin-top:10px;font-size:0.9em;">Готов к записи. Нажмите кнопку ниже.</p>
+                    <canvas id="micVis" style="width:100%;height:60px;margin-top:15px;display:none;"></canvas>
+                    <div style="display:flex;gap:10px;margin-top:15px;">
+                        <button id="recStart" class="btn-analyze" style="display:flex;flex:1;background:linear-gradient(135deg,#10b981,#059669);" onclick="startRecording()"><i class="fa-solid fa-circle"></i> Начать запись</button>
+                        <button id="recStop" class="btn-analyze" style="display:none;flex:1;background:linear-gradient(135deg,#ef4444,#b91c1c);" onclick="stopRecording()"><i class="fa-solid fa-stop"></i> Остановить</button>
+                    </div>
+                </div>
             </div>
 
             <audio id="audioPreview" controls></audio>
@@ -114,20 +141,127 @@
         const visAnim = document.getElementById('visAnim');
         let selectedFile = null;
 
+        // ── Переключение вкладок ──────────────────────────────────────────────
+        function switchTab(tab) {
+            const upload = tab === 'upload';
+            // Если уходим со вкладки записи во время активной записи — корректно останавливаем
+            if (upload && mediaRec && mediaRec.state === 'recording') {
+                try { stopRecording(); } catch (_) {}
+            }
+            document.getElementById('tabUpload').style.background = upload ? 'rgba(16,185,129,0.15)' : 'rgba(255,255,255,0.04)';
+            document.getElementById('tabUpload').style.color = upload ? '#34d399' : 'var(--text-muted)';
+            document.getElementById('tabRecord').style.background = upload ? 'rgba(255,255,255,0.04)' : 'rgba(16,185,129,0.15)';
+            document.getElementById('tabRecord').style.color = upload ? 'var(--text-muted)' : '#34d399';
+            document.getElementById('paneUpload').style.display = upload ? 'block' : 'none';
+            document.getElementById('paneRecord').style.display = upload ? 'none' : 'block';
+        }
+        // Если пользователь уходит со страницы — закрываем микрофон
+        window.addEventListener('beforeunload', () => {
+            try { if (mediaRec && mediaRec.state === 'recording') mediaRec.stop(); } catch (_) {}
+            try { if (micStream) micStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+        });
+
+        function setReady(file, label) {
+            selectedFile = file;
+            const url = URL.createObjectURL(file);
+            audioPreview.src = url;
+            audioPreview.style.display = 'block';
+            analyzeBtn.style.display = 'flex';
+            document.getElementById('initText').textContent = label || "Файл готов к анализу. Нажмите 'ОЦЕНИТЬ'.";
+        }
+
         audioInput.addEventListener('change', function() {
             const file = this.files[0];
             if (file) {
-                selectedFile = file;
-                const url = URL.createObjectURL(file);
-                audioPreview.src = url;
-                audioPreview.style.display = 'block';
                 dropZone.style.display = 'none';
-                analyzeBtn.style.display = 'flex';
-                document.getElementById('initText').textContent = "Файл готов к анализу. Нажмите 'ОЦЕНИТЬ'.";
+                setReady(file, "Файл готов к анализу. Нажмите 'ОЦЕНИТЬ'.");
             }
         });
 
+        // ── Запись с микрофона через MediaRecorder ────────────────────────────
+        let micStream = null, mediaRec = null, chunks = [], recStart = 0, recTimerId = null;
+        let micAudioCtx = null, micAnalyser = null, micRaf = null;
+
+        async function startRecording() {
+            try {
+                micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus'
+                            : MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm'
+                            : '';
+                mediaRec = mime ? new MediaRecorder(micStream, { mimeType: mime }) : new MediaRecorder(micStream);
+                chunks = [];
+                mediaRec.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+                mediaRec.onstop = () => {
+                    const type = mediaRec.mimeType || 'audio/webm';
+                    const ext = type.includes('webm') ? 'webm' : (type.includes('ogg') ? 'ogg' : 'wav');
+                    const blob = new Blob(chunks, { type });
+                    const file = new File([blob], `recording.${ext}`, { type });
+                    setReady(file, 'Запись готова. Нажмите ОЦЕНИТЬ.');
+                };
+                mediaRec.start();
+                recStart = Date.now();
+                document.getElementById('recStart').style.display = 'none';
+                document.getElementById('recStop').style.display = 'flex';
+                document.getElementById('recHint').textContent = '🔴 Идёт запись... Говорите';
+                document.getElementById('recIcon').innerHTML = '<i class="fa-solid fa-microphone-lines" style="color:#ef4444;"></i>';
+                document.getElementById('micVis').style.display = 'block';
+                recTimerId = setInterval(updateRecTimer, 200);
+
+                // Визуализатор
+                micAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                const src = micAudioCtx.createMediaStreamSource(micStream);
+                micAnalyser = micAudioCtx.createAnalyser();
+                micAnalyser.fftSize = 128;
+                src.connect(micAnalyser);
+                drawMicVis();
+            } catch (err) {
+                alert('Не удалось получить доступ к микрофону: ' + err.message);
+            }
+        }
+
+        function updateRecTimer() {
+            const sec = Math.floor((Date.now() - recStart) / 1000);
+            const m = String(Math.floor(sec / 60)).padStart(2, '0');
+            const s = String(sec % 60).padStart(2, '0');
+            document.getElementById('recTimer').textContent = `${m}:${s}`;
+        }
+
+        function drawMicVis() {
+            const cv = document.getElementById('micVis');
+            cv.width = cv.clientWidth; cv.height = cv.clientHeight;
+            const ctx = cv.getContext('2d');
+            const data = new Uint8Array(micAnalyser.frequencyBinCount);
+            const tick = () => {
+                if (!micAnalyser) return;
+                micAnalyser.getByteFrequencyData(data);
+                ctx.clearRect(0, 0, cv.width, cv.height);
+                const bw = cv.width / data.length;
+                for (let i = 0; i < data.length; i++) {
+                    const h = (data[i] / 255) * cv.height;
+                    ctx.fillStyle = `rgba(16,185,129,${0.3 + data[i] / 255 * 0.7})`;
+                    ctx.fillRect(i * bw, cv.height - h, bw - 1, h);
+                }
+                micRaf = requestAnimationFrame(tick);
+            };
+            tick();
+        }
+
+        function stopRecording() {
+            if (mediaRec && mediaRec.state !== 'inactive') mediaRec.stop();
+            if (micStream) micStream.getTracks().forEach(t => t.stop());
+            micStream = null;
+            if (recTimerId) { clearInterval(recTimerId); recTimerId = null; }
+            if (micRaf) { cancelAnimationFrame(micRaf); micRaf = null; }
+            if (micAudioCtx) { micAudioCtx.close().catch(() => {}); micAudioCtx = null; }
+            micAnalyser = null;
+            document.getElementById('recStart').style.display = 'flex';
+            document.getElementById('recStop').style.display = 'none';
+            document.getElementById('recHint').textContent = 'Запись завершена. Прослушайте ниже и оцените.';
+            document.getElementById('recIcon').innerHTML = '<i class="fa-solid fa-circle-check" style="color:#22c55e;"></i>';
+        }
+
         async function runAudioAnalysis() {
+            if (!selectedFile) { alert('Сначала загрузите или запишите файл!'); return; }
             document.getElementById('initText').style.display = 'none';
             analyzeBtn.style.opacity = '0.5';
             analyzeBtn.disabled = true;
@@ -141,31 +275,34 @@
             try {
                 const res = await fetch('/api/recognize-audio', { method: 'POST', body: formData });
                 const data = await res.json();
-                
-                // Имитируем парсинг аудиодорожки
-                setTimeout(() => {
-                    visAnim.style.display = 'none';
-                    analyzeBtn.style.opacity = '1';
-                    analyzeBtn.disabled = false;
 
-                    const emotionNamesRus = { 'Angry': 'Досада / Гнев', 'Disgust': 'Отвращение', 'Fear': 'Страх', 'Happy': 'Радость', 'Neutral': 'Нейтрально', 'Sad': 'Грусть', 'Surprise': 'Удивление' };
+                visAnim.style.display = 'none';
+                analyzeBtn.style.opacity = '1';
+                analyzeBtn.disabled = false;
 
-                    document.getElementById('mainEmoji').textContent = data.emoji;
-                    document.getElementById('mainLabel').textContent = emotionNamesRus[data.emotion];
-                    document.getElementById('resRing').style.display = 'block';
+                if (data.error) {
+                    alert('Ошибка: ' + data.error);
+                    return;
+                }
 
-                    const sorted = Object.entries(data.scores).sort((a,b) => b[1] - a[1]);
-                    document.getElementById('resultsContainer').innerHTML = sorted.map(([emo, val]) => `
-                        <div class="score-bar">
-                            <div class="sc-title"><span>${emotionNamesRus[emo]||emo}</span><span>${val.toFixed(1)}%</span></div>
-                            <div class="sc-track"><div class="sc-fill" style="width: ${val}%;"></div></div>
-                        </div>
-                    `).join('');
-                }, 1500);
+                const emotionNamesRus = { 'Angry': 'Досада / Гнев', 'Disgust': 'Отвращение', 'Fear': 'Страх', 'Happy': 'Радость', 'Neutral': 'Нейтрально', 'Sad': 'Грусть', 'Surprise': 'Удивление' };
 
+                document.getElementById('mainEmoji').textContent = data.emoji;
+                document.getElementById('mainLabel').textContent = emotionNamesRus[data.emotion];
+                document.getElementById('resRing').style.display = 'block';
+
+                const sorted = Object.entries(data.scores).sort((a,b) => b[1] - a[1]);
+                document.getElementById('resultsContainer').innerHTML = sorted.map(([emo, val]) => `
+                    <div class="score-bar">
+                        <div class="sc-title"><span>${emotionNamesRus[emo]||emo}</span><span>${val.toFixed(1)}%</span></div>
+                        <div class="sc-track"><div class="sc-fill" style="width: ${val}%;"></div></div>
+                    </div>
+                `).join('');
             } catch (err) {
                 alert("Ошибка соединения с API");
                 visAnim.style.display = 'none';
+                analyzeBtn.style.opacity = '1';
+                analyzeBtn.disabled = false;
             }
         }
     </script>
