@@ -131,6 +131,10 @@
                     <button class="btn btn-start" id="startBtn" onclick="startScan()"><i class="fa-solid fa-power-off"></i> ЗАПУСТИТЬ ИИ-СКАНЕР</button>
                     <button class="btn btn-stop" id="stopBtn" onclick="stopScan()"><i class="fa-solid fa-stop"></i> ОСТАНОВИТЬ СЕАНС</button>
                 </div>
+                <div id="lieDiagnostic" style="display:none;margin-top:18px;padding:16px 20px;border-radius:14px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.25);color:#fecaca;font-size:0.92em;line-height:1.55;">
+                    <div style="font-weight:700;color:#f87171;margin-bottom:8px;"><i class="fa-solid fa-triangle-exclamation"></i> <span id="lieDiagTitle">Не удалось получить доступ к камере/микрофону</span></div>
+                    <div id="lieDiagBody"></div>
+                </div>
             </div>
             
             <!-- Right Side: AI Analytics -->
@@ -196,24 +200,74 @@
         }
         setInterval(pollServerStatus, 2500);
 
+        function lieShowDiag(title, html) {
+            const box = document.getElementById('lieDiagnostic');
+            document.getElementById('lieDiagTitle').textContent = title;
+            document.getElementById('lieDiagBody').innerHTML = html;
+            box.style.display = 'block';
+        }
+        function lieHideDiag() { document.getElementById('lieDiagnostic').style.display = 'none'; }
+
+        function isSecureCtx() {
+            return window.isSecureContext === true ||
+                   ['localhost', '127.0.0.1'].includes(location.hostname);
+        }
+
         async function startScan() {
+            lieHideDiag();
+            if (!isSecureCtx()) {
+                lieShowDiag('Нужен HTTPS или localhost',
+                    'Браузер блокирует камеру и микрофон по HTTP с IP-адреса. ' +
+                    'Откройте сайт по <b>http://localhost:8888/lie-detector</b> либо <b>http://127.0.0.1:8888/lie-detector</b>.');
+                return;
+            }
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                lieShowDiag('Браузер не поддерживает getUserMedia', 'Попробуйте свежий Chrome / Edge / Safari / Firefox.');
+                return;
+            }
+
+            const attempts = [
+                { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: true },
+                { video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: true },
+                { video: true, audio: true },
+            ];
+            let lastErr = null;
+            for (const c of attempts) {
+                try { videoStream = await navigator.mediaDevices.getUserMedia(c); break; }
+                catch (e) {
+                    lastErr = e;
+                    if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError' || e.name === 'NotReadableError')) break;
+                }
+            }
+            if (!videoStream) {
+                const name = (lastErr && lastErr.name) || 'Error';
+                const msg = (lastErr && lastErr.message) || String(lastErr);
+                let hint;
+                if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError') {
+                    hint = '<b>Доступ запрещён.</b> Разрешите камеру и микрофон в адресной строке.<br>' +
+                           'На macOS: «Системные настройки → Конфиденциальность → Камера/Микрофон» — включите ваш браузер.';
+                } else if (name === 'NotFoundError' || name === 'OverconstrainedError' || name === 'DevicesNotFoundError') {
+                    hint = 'Камера или микрофон не найдены в системе.';
+                } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+                    hint = 'Камера или микрофон заняты другим приложением (Zoom, FaceTime, Teams и т.п.). Закройте его и повторите.';
+                } else {
+                    hint = 'Техническая ошибка: <code>' + name + '</code> — ' + msg;
+                }
+                lieShowDiag('Не удалось получить доступ к камере/микрофону', hint);
+                return;
+            }
+
             try {
-                videoStream = await navigator.mediaDevices.getUserMedia({
-                    video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
-                    audio: true
-                });
                 const video = document.getElementById('videoStream');
                 video.srcObject = videoStream;
-                video.muted = true; // важно: иначе будет фидбэк
+                video.muted = true;  // важно: иначе будет фидбэк
                 await video.play().catch(() => {});
                 document.getElementById('startBtn').style.display = 'none';
                 document.getElementById('stopBtn').style.display = 'flex';
                 document.getElementById('recBadge').style.display = 'flex';
-
                 document.getElementById('faceCard').classList.add('active');
                 document.getElementById('audioCard').classList.add('active');
 
-                // Подготовка Audio API
                 audioContext = new (window.AudioContext || window.webkitAudioContext)();
                 if (audioContext.state === 'suspended') await audioContext.resume();
                 analyser = audioContext.createAnalyser();
@@ -230,7 +284,7 @@
                 drawVisualizer();
                 scheduleNext(0);
             } catch (err) {
-                alert("Ошибка доступа: " + err.message);
+                lieShowDiag('Ошибка запуска потока', (err && err.message) || String(err));
             }
         }
 

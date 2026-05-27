@@ -142,6 +142,15 @@
                 <button class="btn btn-start" onclick="startCamera()"><i class="fa-solid fa-power-off"></i> ЗАПУСТИТЬ</button>
                 <button class="btn btn-stop" onclick="stopCamera()"><i class="fa-solid fa-stop"></i> ОСТАНОВИТЬ</button>
             </div>
+            <div id="camDiagnostic" style="display:none;margin-top:18px;padding:16px 20px;border-radius:14px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.25);color:#fecaca;font-size:0.92em;line-height:1.55;">
+                <div style="font-weight:700;color:#f87171;margin-bottom:8px;"><i class="fa-solid fa-triangle-exclamation"></i> <span id="diagTitle">Не удалось получить доступ к камере</span></div>
+                <div id="diagBody"></div>
+                <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap;">
+                    <button onclick="listDevices()" style="background:rgba(255,255,255,0.06);color:#fff;border:1px solid rgba(255,255,255,0.1);padding:8px 14px;border-radius:10px;cursor:pointer;font-weight:600;font-size:0.9em;"><i class="fa-solid fa-list"></i> Проверить устройства</button>
+                    <button onclick="startCamera()" style="background:rgba(59,130,246,0.15);color:#60a5fa;border:1px solid rgba(59,130,246,0.3);padding:8px 14px;border-radius:10px;cursor:pointer;font-weight:600;font-size:0.9em;"><i class="fa-solid fa-rotate-right"></i> Попробовать снова</button>
+                </div>
+                <div id="devList" style="margin-top:10px;font-family:monospace;font-size:0.85em;color:#cbd5e1;"></div>
+            </div>
         </div>
 
         <!-- Правая колонка: Результаты -->
@@ -210,19 +219,122 @@
         }
         setInterval(pollServerStatus, 2000); pollServerStatus();
 
-        async function startCamera() {
+        function hideDiag() { document.getElementById('camDiagnostic').style.display = 'none'; }
+        function showDiag(title, html) {
+            const box = document.getElementById('camDiagnostic');
+            document.getElementById('diagTitle').textContent = title;
+            document.getElementById('diagBody').innerHTML = html;
+            box.style.display = 'block';
+        }
+
+        function isSecureCtx() {
+            // localhost/127.0.0.1/HTTPS считаются secure
+            return window.isSecureContext === true ||
+                   ['localhost', '127.0.0.1'].includes(location.hostname);
+        }
+
+        async function listDevices() {
+            const out = document.getElementById('devList');
+            out.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> опрос устройств…';
             try {
-                stream = await navigator.mediaDevices.getUserMedia({
-                    video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
-                });
+                if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+                    out.textContent = 'mediaDevices API недоступен (нужен HTTPS или localhost).';
+                    return;
+                }
+                const devs = await navigator.mediaDevices.enumerateDevices();
+                const cams = devs.filter(d => d.kind === 'videoinput');
+                if (cams.length === 0) {
+                    out.innerHTML = '⚠️ Камеры в системе <b>не найдены</b>. Возможно, на macOS отозвано разрешение для браузера в «Системные настройки → Конфиденциальность → Камера».';
+                } else {
+                    out.innerHTML = '✅ Найдено камер: <b>' + cams.length + '</b><br>' +
+                        cams.map((d, i) => '  ' + (i + 1) + '. ' + (d.label || '(имя скрыто до разрешения)')).join('<br>');
+                }
+            } catch (e) {
+                out.textContent = 'Ошибка опроса: ' + (e.name || '') + ' — ' + (e.message || e);
+            }
+        }
+
+        async function startCamera() {
+            hideDiag();
+
+            // 1) Secure context (localhost/HTTPS) — иначе API недоступен
+            if (!isSecureCtx()) {
+                showDiag('Нужен HTTPS или localhost',
+                    'Браузер запрещает доступ к камере по HTTP с IP-адреса. ' +
+                    'Откройте сайт по адресу <b>http://localhost:8888/camera</b> либо <b>http://127.0.0.1:8888/camera</b>.');
+                return;
+            }
+            // 2) Проверяем что API вообще существует
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                showDiag('Браузер не поддерживает getUserMedia',
+                    'Попробуйте свежий Chrome / Edge / Safari / Firefox.');
+                return;
+            }
+
+            // Каскад попыток: сначала с предпочтением фронтальной камеры, потом просто любая
+            const attempts = [
+                { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } },
+                { video: { width: { ideal: 640 }, height: { ideal: 480 } } },
+                { video: true },
+            ];
+
+            let lastErr = null;
+            for (const constraints of attempts) {
+                try {
+                    stream = await navigator.mediaDevices.getUserMedia(constraints);
+                    break;
+                } catch (e) {
+                    lastErr = e;
+                    // NotFoundError / OverconstrainedError — попробуем менее строгие; иначе сразу выходим
+                    if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError' || e.name === 'NotReadableError')) {
+                        break;
+                    }
+                }
+            }
+
+            if (!stream) {
+                const name = (lastErr && lastErr.name) || 'Error';
+                const msg = (lastErr && lastErr.message) || String(lastErr);
+                let hint;
+                switch (name) {
+                    case 'NotAllowedError':
+                    case 'PermissionDeniedError':
+                    case 'SecurityError':
+                        hint = '<b>Доступ к камере запрещён.</b><br>' +
+                               '• Кликните по иконке камеры/замка в адресной строке и разрешите сайту использовать камеру.<br>' +
+                               '• На macOS: «Системные настройки → Конфиденциальность и безопасность → Камера» — включите ваш браузер.<br>' +
+                               '• Перезагрузите страницу после смены разрешения.';
+                        break;
+                    case 'NotFoundError':
+                    case 'OverconstrainedError':
+                    case 'DevicesNotFoundError':
+                        hint = 'Подходящая камера не найдена. Подключите камеру и нажмите «Попробовать снова».';
+                        break;
+                    case 'NotReadableError':
+                    case 'TrackStartError':
+                        hint = 'Камера занята другим приложением (Zoom, FaceTime, Photo Booth, Teams и т.п.). Закройте его и повторите.';
+                        break;
+                    case 'AbortError':
+                        hint = 'Запрос был прерван. Попробуйте ещё раз.';
+                        break;
+                    default:
+                        hint = 'Техническая ошибка: <code>' + name + '</code> — ' + msg;
+                }
+                showDiag('Не удалось получить доступ к камере', hint);
+                return;
+            }
+
+            try {
                 const video = document.getElementById('videoStream');
                 video.srcObject = stream;
                 await video.play().catch(() => {});
                 isRunning = true;
-                resetNextFrame = true;  // на старте — чистим серверный буфер сглаживания
+                resetNextFrame = true;
                 updateStatus('СКАНИРОВАНИЕ...', true);
                 scheduleNext(0);
-            } catch (err) { alert('Ошибка доступа к камере: ' + err.message); }
+            } catch (err) {
+                showDiag('Ошибка запуска видеопотока', (err && err.message) || String(err));
+            }
         }
 
         function stopCamera() {
